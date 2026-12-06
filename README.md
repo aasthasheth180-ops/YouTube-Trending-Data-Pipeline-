@@ -247,19 +247,94 @@ The grounding layer instructs the model to:
 
 ## Data Quality & Reliability
 
-TrendAtlas includes a dedicated Data Health layer because analytics are only useful when the underlying pipeline can be trusted.
+### Collection and retry policy
 
-The system monitors or records:
+Trending pages, category lookups, and channel batches share a three-attempt
+policy. HTTP 429, 500, 502, 503, and 504, transient connection errors, and
+socket timeouts are retried with a base delay of 1 second, then 2 seconds,
+plus up to 1 second of jitter. Each request uses a 20-second socket timeout
+and the bundled YouTube discovery document. A 403 with a recognized rate
+limit reason is retried. Daily or project quota exhaustion stops new YouTube
+requests for the run. Other 403 responses fail the affected market. Audits
+omit YouTube request URLs and count retries even when a later request fails.
+See the [YouTube quota and API error reference](https://developers.google.com/youtube/data/reference/rest/v3/core_errors).
 
-- snapshot freshness
-- expected market coverage
-- metadata enrichment coverage
-- exact duplicate checks
-- pipeline audit status
-- records fetched and written
-- ingestion retry counts
+### Window recovery and reconciliation
 
-Validation occurs before historical snapshots are committed to storage.
+The four collection windows begin at 00:00, 06:00, 12:00, and 18:00 UTC.
+Ingestion checks each market for a validated S3 snapshot before calling
+YouTube. It recognizes older timestamped snapshots in both partition
+layouts. New filenames use the window start and store the actual collection
+timestamp in the payload. S3 conditional puts make concurrent writes
+idempotent. If the primary key is already occupied by a corrupted snapshot,
+a second deterministic key ending in `.recovery.json` allows a current-window
+repair while preserving the original object.
+See [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+
+The run audit records expected and present market windows, collection
+attempts, successful and failed market counts, and per-market fetched,
+validated, and written counts. A market is successful when it has either a
+validated checkpoint or a confirmed write. `SUCCESS` requires every expected
+market window, `PARTIAL_SUCCESS` indicates some are present, and `FAILED`
+indicates none are confirmed or setup failed. Both incomplete statuses fail
+the workflow. Independent markets still run after a market-specific failure.
+Category or channel request failure leaves the affected market unwritten.
+An S3 checkpoint read or list failure blocks collection for that market
+until a rerun can check it safely. An S3 write failure records the stage
+and leaves validated and written counts separate. If the run stops or its
+audit upload fails, confirmed snapshots remain available as checkpoints.
+An audit upload failure fails the workflow and logs the run ID.
+A same-window rerun checks completed markets and collects eligible gaps.
+
+### Validation, freshness, and historical gaps
+
+Raw snapshots require nonempty items with unique video IDs and ranks,
+snippet and statistics objects, a consistent UTC timestamp and date, and
+a consistent region. Recognized statistics are checked when present.
+Schema 1.0 metadata must agree with the items. The reader also accepts
+older partitioned snapshots without a schema version. Malformed objects
+are excluded and logged with their source key, observation time, and reason
+under `audit/quarantine/` where permissions permit. The source remains in S3.
+Validation errors for incoming data appear in the run audit before raw upload.
+
+A valid 98- or 99-record snapshot counts as present. The Data Health artifact
+reports expected and present market windows and counts below the 100-record
+request target separately. Freshness uses the latest validated six-hour
+window with every expected market present. The automatic range starts at the
+first usable observation and includes closed windows and any observed current
+window. Use an explicit range for periods with different market coverage:
+
+```bash
+python build_history.py --gaps 2026-08-20T00:00:00Z 2026-08-21T18:00:00Z --regions US,CA,GB,IN
+```
+
+YouTube's `mostPopular` endpoint returns current rankings. A missed historical
+window can be reported, and derived artifacts can be rebuilt from the raw
+snapshots that exist. Collection can recover a missing current window.
+See the [YouTube videos.list reference](https://developers.google.com/youtube/data/reference/rest/v3/videos/list).
+
+### Incremental history loading and serving recovery
+
+```bash
+python build_history.py --cache history.sqlite
+python build_serving_artifacts.py --cache history.sqlite
+python build_serving_artifacts.py --full-rebuild
+```
+
+The optional SQLite cache reuses validated rows by bucket, object key,
+ETag, and validation version. New or changed objects are read and
+validated. Each run lists S3 so removed objects are excluded. Historical
+loads deduplicate by video, region, and capture timestamp. Lifecycle output
+keeps the final observation per video, region, and calendar day.
+
+Serving shares one historical load, one intelligence computation, and one
+prediction pass across its six artifacts. The scheduled workflow uses an
+uncached build on its ephemeral runner. Analytics and predictions still use
+the validated history together because late arrivals can change prior-row,
+rolling, and cross-region calculations. A full rebuild bypasses the optional
+cache and rewrites the same six serving keys. If the local cache is
+unreadable, the cached run fails before publishing and the full rebuild
+reads S3 directly.
 
 ---
 
@@ -283,7 +358,20 @@ Validate and store snapshots
 Build TrendAtlas serving artifacts
 ```
 
-The same workflow can also be triggered manually when required.
+The production workflow can also be triggered manually. It serializes
+scheduled and manual runs and builds serving artifacts after successful
+ingestion. A separate push and pull request quality gate compiles Python
+and runs the offline regression suite without production credentials.
+
+```bash
+python -m compileall -q *.py ai analytics ml tests
+python -m unittest discover -s tests -v
+```
+
+Tests fake the YouTube transport and S3, pin the collection clock and
+retry jitter where needed, and exercise the serving builders with synthetic
+snapshots. `test_phase9_intelligence.py` remains a separately invoked
+live diagnostic.
 
 ---
 

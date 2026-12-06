@@ -1,8 +1,17 @@
+import argparse
+from contextlib import closing, nullcontext
+import logging
+import sqlite3
+from datetime import timedelta
 import os
 import pandas as pd
 import json
 import boto3
 from dotenv import load_dotenv
+
+from snapshot_quality import (
+    REGION, TARGET_RECORD_COUNT, read_validated_snapshot, summarize_windows, utc_timestamp, window_start,
+)
 
 load_dotenv()
 
@@ -12,65 +21,92 @@ AWS_REGION = os.getenv("AWS_DEFAULT_REGION", "us-east-1")
 PREFIX = "raw/trending/"
 
 
-def list_historical_snapshots():
-    s3 = boto3.client(
-        "s3",
-        region_name=AWS_REGION
-    )
+# Bump when the raw validation rules or the cached row format change.
+CACHE_VERSION = 1
 
+
+def list_snapshot_objects(s3):
     paginator = s3.get_paginator("list_objects_v2")
+    return {
+        obj["Key"]: obj.get("ETag")
+        for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=PREFIX)
+        for obj in page.get("Contents", [])
+        if obj["Key"].endswith(".json")
+    }
 
-    snapshot_keys = []
 
-    for page in paginator.paginate(
-        Bucket=S3_BUCKET,
-        Prefix=PREFIX
-    ):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
+def list_historical_snapshots():
+    s3 = boto3.client("s3", region_name=AWS_REGION)
+    return list(list_snapshot_objects(s3))
 
-            if key.endswith(".json"):
-                snapshot_keys.append(key)
 
-    return snapshot_keys
-
-def read_snapshot(s3, key):
-    response = s3.get_object(
-        Bucket=S3_BUCKET,
-        Key=key
+def combine_historical_snapshots(snapshot_keys=None, *, s3=None, cache_path=None):
+    """Load validated snapshots, optionally reusing validated rows by S3 key and ETag."""
+    if s3 is None:
+        s3 = boto3.client("s3", region_name=AWS_REGION)
+    objects = (
+        list_snapshot_objects(s3) if snapshot_keys is None
+        else dict.fromkeys(snapshot_keys)
     )
-
-    body = response["Body"].read()
-
-    snapshot = json.loads(body)
-
-    return snapshot
-
-def combine_historical_snapshots(snapshot_keys):
-    s3 = boto3.client(
-        "s3",
-        region_name=AWS_REGION
-    )
-
     all_records = []
-
-    for key in snapshot_keys:
-        snapshot = read_snapshot(
-            s3,
-            key
-        )
-
-        schema_version = snapshot.get("metadata", {}).get("schema_version","legacy")
-
-        items = snapshot.get("items", [])
-
-        for item in items:
-             item["schema_version"] = schema_version
-
-
-        all_records.extend(items)
-
+    seen = set()
+    duplicates = 0
+    cache_context = closing(sqlite3.connect(cache_path)) if cache_path else nullcontext()
+    with cache_context as cache:
+        if cache is not None:
+            cache.execute("""
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    bucket TEXT, key TEXT, etag TEXT, version INTEGER, rows TEXT,
+                    PRIMARY KEY (bucket, key)
+                )
+            """)
+        for key, etag in sorted(objects.items()):
+            cached = None
+            if cache is not None and etag:
+                cached = cache.execute(
+                    "SELECT rows FROM snapshots WHERE bucket=? AND key=? AND etag=? AND version=?",
+                    (S3_BUCKET, key, etag, CACHE_VERSION),
+                ).fetchone()
+            if cached:
+                rows = json.loads(cached[0])
+            else:
+                validated = read_validated_snapshot(s3, S3_BUCKET, key, identity=etag)
+                if validated is None:
+                    continue
+                items, version, actual_etag = validated
+                rows = [dict(item, schema_version=version) for item in items]
+                if cache is not None and etag and actual_etag == etag:
+                    with cache:
+                        cache.execute(
+                            "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, ?)",
+                            (S3_BUCKET, key, etag, CACHE_VERSION, json.dumps(rows)),
+                        )
+            for row in rows:
+                timestamp = utc_timestamp(row["fetch_timestamp"])
+                observation = row["id"], row["region_code"], timestamp
+                if observation not in seen:
+                    all_records.append(dict(row, fetch_timestamp=timestamp.isoformat(timespec="microseconds")))
+                    seen.add(observation)
+                else:
+                    duplicates += 1
+    if duplicates:
+        logging.getLogger(__name__).warning("Excluded %s duplicate raw observations", duplicates)
     return all_records
+
+
+def history_cli():
+    parser = argparse.ArgumentParser(description="Inspect TrendAtlas history and collection gaps")
+    parser.add_argument("--cache", default=os.getenv("TRENDATLAS_HISTORY_CACHE"))
+    parser.add_argument("--full-rebuild", action="store_true", help="Read and validate every raw object")
+    parser.add_argument("--gaps", nargs=2, metavar=("START", "END"),
+                        help="Print missing windows over an inclusive UTC ISO timestamp range")
+    parser.add_argument("--regions", default=os.getenv("YOUTUBE_REGIONS", "US,CA,GB,IN"))
+    args = parser.parse_args()
+    args.regions = {region.strip().upper() for region in args.regions.split(",")}
+    if any(not REGION.fullmatch(region) for region in args.regions):
+        parser.error("--regions must contain comma-separated two-letter market codes")
+    return args
+
 
 def load_audit_history(s3):
     """
@@ -127,6 +163,14 @@ def load_audit_history(s3):
 
 
 if __name__ == "__main__":
+    args = history_cli()
+    cache_path = None if args.full_rebuild else args.cache
+    if args.gaps:
+        start, end = map(utc_timestamp, args.gaps)
+        rows = combine_historical_snapshots(cache_path=cache_path)
+        observations = {(utc_timestamp(row["fetch_timestamp"]), row["region_code"]) for row in rows}
+        print(json.dumps(summarize_windows(observations, args.regions, start, end), indent=2))
+        raise SystemExit(0)
 
 
     # ---------------------------------------------------------
@@ -153,13 +197,12 @@ if __name__ == "__main__":
     # LOAD HISTORICAL YOUTUBE SNAPSHOTS
     # ---------------------------------------------------------
 
-    keys = list_historical_snapshots()
+    records = combine_historical_snapshots(s3=s3, cache_path=cache_path)
 
-    print(f"Found {len(keys)} historical snapshots")
+    if not records:
+        raise SystemExit("No validated historical snapshots available")
 
-    records = combine_historical_snapshots(keys)
-
-    print(f"Found {len(records)} historical video observations")
+    print(f"Found {len(records)} validated historical video observations")
 
 
     df = pd.DataFrame(records)
@@ -1586,27 +1629,25 @@ if __name__ == "__main__":
 # EXPECTED VS RECEIVED RECORDS
 # ---------------------------------------------------------
 
-    EXPECTED_RECORDS_PER_SNAPSHOT = 100
-
-    snapshot_record_counts["expected_records"] = EXPECTED_RECORDS_PER_SNAPSHOT
+    snapshot_record_counts["target_records"] = TARGET_RECORD_COUNT
 
     snapshot_record_counts["record_difference"] = (
         snapshot_record_counts["records_received"]
-        - snapshot_record_counts["expected_records"]
+        - snapshot_record_counts["target_records"]
     )
 
-    snapshot_record_counts["completion_pct"] = (
+    snapshot_record_counts["target_pct"] = (
         snapshot_record_counts["records_received"]
-        / snapshot_record_counts["expected_records"]
+        / snapshot_record_counts["target_records"]
         * 100
     )
 
-    snapshot_record_counts["record_status"] = "complete"
+    snapshot_record_counts["record_status"] = "target_reached"
 
     snapshot_record_counts.loc[
-        snapshot_record_counts["records_received"] < EXPECTED_RECORDS_PER_SNAPSHOT,
+        snapshot_record_counts["records_received"] < TARGET_RECORD_COUNT,
         "record_status"
-    ] = "below_expected"
+    ] = "below_target"
 
 # ---------------------------------------------------------
 # DATA QUALITY — MISSING FIELD COUNTS
@@ -1681,7 +1722,7 @@ if __name__ == "__main__":
 # DATA QUALITY — REGION COMPLETENESS
 # ---------------------------------------------------------
 
-    EXPECTED_REGIONS = {"CA", "GB", "IN", "US"}
+    EXPECTED_REGIONS = args.regions
 
     observed_regions = set(
         df["region_code"]
@@ -1734,117 +1775,18 @@ if __name__ == "__main__":
 # DATA QUALITY — COLLECTION WINDOW COMPLETENESS
 # ---------------------------------------------------------
 
-    EXPECTED_INTERVAL_HOURS = 6
-    GAP_TOLERANCE_HOURS = 9
-
-    collection_window_timing = (
-        snapshot_record_counts[
-            [
-                "region_code",
-                "fetch_timestamp"
-            ]
-        ]
-        .sort_values(
-            ["region_code", "fetch_timestamp"]
-        )
-        .copy()
+    observations = list(
+        df[["fetch_timestamp", "region_code"]].dropna().drop_duplicates()
+        .itertuples(index=False, name=None)
+    )
+    current_time = pd.Timestamp.now(tz="UTC")
+    window_quality = summarize_windows(
+        observations,
+        args.regions,
+        min(timestamp for timestamp, _ in observations),
+        max(window_start(current_time) - timedelta(hours=6), max(timestamp for timestamp, _ in observations)),
     )
 
-    collection_window_timing["previous_snapshot"] = (
-        collection_window_timing
-        .groupby("region_code")["fetch_timestamp"]
-        .shift(1)
-    )
-
-    collection_window_timing["gap_hours"] = (
-        collection_window_timing["fetch_timestamp"]
-        - collection_window_timing["previous_snapshot"]
-    ).dt.total_seconds() / 3600
-
-    collection_gaps = collection_window_timing[
-        collection_window_timing["gap_hours"]
-        > GAP_TOLERANCE_HOURS
-    ].copy()
-
-    collection_gaps["estimated_missing_windows"] = (
-        (
-            collection_gaps["gap_hours"]
-            / EXPECTED_INTERVAL_HOURS
-        )
-        .round()
-        .astype(int)
-        - 1
-    )
-
-    collection_gaps["estimated_missing_windows"] = (
-        collection_gaps["estimated_missing_windows"]
-        .clip(lower=1)
-    )
-
-    collection_window_summary = (
-        collection_gaps
-        .groupby("region_code")
-        .agg(
-            detected_large_gaps=(
-                "gap_hours",
-                "count"
-            ),
-            estimated_missing_windows=(
-                "estimated_missing_windows",
-                "sum"
-            ),
-            largest_gap_hours=(
-                "gap_hours",
-                "max"
-            )
-        )
-        .reset_index()
-    )
-
-# ---------------------------------------------------------
-# DATA QUALITY — MISSING REGION/WINDOW SNAPSHOTS
-# ---------------------------------------------------------
-
-    missing_window_summary = (
-        collection_gaps[
-            [
-                "region_code",
-                "previous_snapshot",
-                "fetch_timestamp",
-                "gap_hours",
-                "estimated_missing_windows"
-            ]
-        ]
-        .copy()
-    )
-
-    missing_window_summary["gap_start"] = (
-        missing_window_summary["previous_snapshot"]
-    )
-
-    missing_window_summary["gap_end"] = (
-        missing_window_summary["fetch_timestamp"]
-    )
-
-    missing_window_summary["missing_region"] = (
-        missing_window_summary["region_code"]
-    )
-
-    missing_window_summary = (
-        missing_window_summary[
-            [
-                "missing_region",
-                "gap_start",
-                "gap_end",
-                "gap_hours",
-                "estimated_missing_windows"
-            ]
-        ]
-        .sort_values(
-            ["gap_start", "missing_region"]
-        )
-        .reset_index(drop=True)
-    )
 
 # ---------------------------------------------------------
 # DATA QUALITY — CATEGORY ENRICHMENT COMPLETENESS
@@ -2002,32 +1944,16 @@ if __name__ == "__main__":
 # PIPELINE HEALTH — FRESHNESS
 # ---------------------------------------------------------
 
-    if last_successful_run_summary is not None:
-
-        current_time = pd.Timestamp.now(tz="UTC")
-
-        last_success_time = (
-            last_successful_run["ended_at"]
-        )
-
-        freshness_hours = (
-            current_time - last_success_time
-        ).total_seconds() / 3600
-
-        if freshness_hours <= 9:
-            freshness_status = "FRESH"
-        else:
-            freshness_status = "STALE"
-
+    latest_complete = window_quality["latest_complete_at"]
+    freshness_summary = None
+    if latest_complete:
+        freshness_hours = (current_time - utc_timestamp(latest_complete)).total_seconds() / 3600
         freshness_summary = {
             "checked_at": current_time,
-            "last_successful_run": last_success_time,
+            "latest_complete_at": latest_complete,
             "freshness_hours": freshness_hours,
-            "freshness_status": freshness_status
+            "freshness_status": "FRESH" if freshness_hours <= 9 else "STALE",
         }
-
-    else:
-        freshness_summary = None
 
 
 # ---------------------------------------------------------
@@ -2048,7 +1974,7 @@ if __name__ == "__main__":
     ).sum()
 
     failed_run_count = (
-        audit_df["status"] == "FAILED"
+        audit_df["status"].isin(["FAILED", "PARTIAL_SUCCESS"])
     ).sum()
 
     success_rate_pct = (
@@ -2087,7 +2013,7 @@ if __name__ == "__main__":
             ),
             failed_runs=(
                 "status",
-                lambda x: (x == "FAILED").sum()
+                lambda x: x.isin(["FAILED", "PARTIAL_SUCCESS"]).sum()
             )
         )
         .reset_index()
@@ -2202,7 +2128,7 @@ if __name__ == "__main__":
 # ---------------------------------------------------------
 
     failed_runs = audit_df[
-        audit_df["status"] == "FAILED"
+        audit_df["status"].isin(["FAILED", "PARTIAL_SUCCESS"])
     ].copy()
 
     failed_run_count = len(failed_runs)
@@ -2679,7 +2605,7 @@ if __name__ == "__main__":
     )
 
 
-    print("\nExpected vs received record summary:")
+    print("\nTarget vs received record summary:")
 
     print(
         snapshot_record_counts
@@ -2688,15 +2614,15 @@ if __name__ == "__main__":
             snapshots=("fetch_timestamp", "count"),
             average_received=("records_received", "mean"),
             minimum_received=("records_received", "min"),
-            average_completion_pct=("completion_pct", "mean")
+            average_target_pct=("target_pct", "mean")
         )
         .reset_index()
         .to_string(index=False)
     )
 
     print(
-        "\nSnapshots below expected:",
-        (snapshot_record_counts["records_received"] < EXPECTED_RECORDS_PER_SNAPSHOT).sum()
+        "\nPresent snapshots below the 100-record target:",
+        (snapshot_record_counts["records_received"] < TARGET_RECORD_COUNT).sum()
     )
 
     print(
@@ -2867,76 +2793,12 @@ if __name__ == "__main__":
         .to_string(index=False)
     )
 
-    print("\nCollection-window completeness summary:")
-
     print(
-        collection_window_summary.to_string(index=False)
+        f"Validated market windows: {window_quality['windows_present']}/"
+        f"{window_quality['windows_expected']}"
     )
-
-    print(
-        "\nTotal detected large gaps:",
-        len(collection_gaps)
-    )
-
-    print(
-        "Estimated missing collection windows:",
-        collection_gaps["estimated_missing_windows"].sum()
-    )
-
-    print("\nDetected collection gaps:")
-
-    print(
-        collection_gaps[
-            [
-                "region_code",
-                "previous_snapshot",
-                "fetch_timestamp",
-                "gap_hours",
-                "estimated_missing_windows"
-            ]
-        ]
-        .sort_values(
-            "gap_hours",
-            ascending=False
-        )
-        .to_string(index=False)
-    )
-
-    print("\nMissing region/window snapshot summary:")
-
-    print(
-        missing_window_summary
-        .groupby("missing_region")
-        .agg(
-            gap_events=("gap_start", "count"),
-            estimated_missing_snapshots=(
-                "estimated_missing_windows",
-                "sum"
-            ),
-            largest_gap_hours=("gap_hours", "max")
-        )
-        .reset_index()
-        .to_string(index=False)
-    )
-
-    print(
-        "\nTotal estimated missing region snapshots:",
-        missing_window_summary[
-            "estimated_missing_windows"
-        ].sum()
-    )
-
-    print("\nLargest missing region/window events:")
-
-    print(
-        missing_window_summary
-        .sort_values(
-            "gap_hours",
-            ascending=False
-        )
-        .head(20)
-        .to_string(index=False)
-    )
+    print("Missing market windows:", len(window_quality["missing_windows"]))
+    print(pd.DataFrame(window_quality["missing_windows"]).tail(20).to_string(index=False))
 
     print("\nCategory enrichment completeness:")
 
@@ -3012,8 +2874,8 @@ if __name__ == "__main__":
         )
 
         print(
-            "Last successful run:",
-            freshness_summary["last_successful_run"]
+            "Latest complete window observation:",
+            freshness_summary["latest_complete_at"]
         )
 
         print(
@@ -3032,7 +2894,7 @@ if __name__ == "__main__":
     else:
         print(
             "Freshness unavailable: "
-            "no successful runs found."
+            "no complete validated windows found."
         )
     
 

@@ -13,7 +13,6 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from build_history import (
-    list_historical_snapshots,
     combine_historical_snapshots,
 )
 
@@ -100,13 +99,12 @@ def records_from_df(df, columns=None, limit=None):
     ]
 
 
-def load_raw_history():
+def load_raw_history(*, cache_path=None):
     """
     Load historical YouTube snapshots from S3.
     """
 
-    keys = list_historical_snapshots()
-    records = combine_historical_snapshots(keys)
+    records = combine_historical_snapshots(cache_path=cache_path)
 
     return pd.DataFrame(records)
 
@@ -185,25 +183,20 @@ def add_prediction_results(raw_df, latest_video_state):
     return result, latest_date
 
 
-def build_fact_package():
+def build_fact_package(raw_df=None, intelligence=None, prediction_results=None):
     """
     Build a compact, structured collection of facts for Gemini.
 
     All numeric calculations happen before Gemini receives the data.
     """
 
-    raw_df = load_raw_history()
-
-    intelligence = prepare_historical_intelligence(
-        raw_df
-    )
-
-    latest_state, prediction_date = (
-        add_prediction_results(
-            raw_df,
-            intelligence["latest_video_state"],
-        )
-    )
+    if raw_df is None:
+        raw_df = load_raw_history()
+    if intelligence is None:
+        intelligence = prepare_historical_intelligence(raw_df)
+    if prediction_results is None:
+        prediction_results = add_prediction_results(raw_df, intelligence["latest_video_state"])
+    latest_state, prediction_date = prediction_results
 
     # ---------------------------------------------------------
     # RISING VIDEOS

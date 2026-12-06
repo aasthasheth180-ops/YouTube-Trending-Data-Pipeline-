@@ -3189,7 +3189,11 @@ elif chapter == "08 · Data Health":
         audit_error = str(exc)
 
     latest_audit_status = "Unavailable"
-    freshness_hours = np.nan
+    latest_complete_at = pd.to_datetime(data_health.get("latest_complete_at"), utc=True, errors="coerce")
+    freshness_hours = (
+        (pd.Timestamp.now(tz="UTC") - latest_complete_at).total_seconds() / 3600
+        if pd.notna(latest_complete_at) else np.nan
+    )
     success_rate = np.nan
 
     if not audit.empty:
@@ -3205,10 +3209,6 @@ elif chapter == "08 · Data Health":
             a = a.sort_values("ended_at")
             latest_run = a.iloc[-1]
             latest_audit_status = safe_text(latest_run.get("status"), "Unavailable")
-            if pd.notna(latest_run.get("ended_at")):
-                freshness_hours = (
-                    pd.Timestamp.now(tz="UTC") - latest_run["ended_at"]
-                ).total_seconds() / 3600
 
         if "status" in a.columns and len(a):
             success_rate = 100 * (a["status"] == "SUCCESS").mean()
@@ -3248,16 +3248,16 @@ elif chapter == "08 · Data Health":
         health_message = (
             f"The latest audited run succeeded, the pipeline is within the 9-hour freshness threshold, "
             f"all {len(EXPECTED_REGIONS)} expected markets are represented in the latest complete view, "
-            f"and no exact video-region-snapshot duplicates were detected."
+            f"and the serving history has unique video-region-snapshot observations."
         )
     else:
         issues = []
         if latest_audit_status != "SUCCESS":
             issues.append(f"latest audit status is {latest_audit_status}")
         if pd.isna(freshness_hours):
-            issues.append("audit freshness is unavailable")
+            issues.append("complete-window freshness is unavailable")
         elif freshness_hours > 9:
-            issues.append(f"latest audited activity is {freshness_hours:.1f} hours old")
+            issues.append(f"latest complete collection is {freshness_hours:.1f} hours old")
         if region_coverage < len(EXPECTED_REGIONS):
             issues.append(f"latest complete-view coverage is {region_coverage}/{len(EXPECTED_REGIONS)} markets")
         if duplicate_count:
@@ -3315,6 +3315,16 @@ elif chapter == "08 · Data Health":
                 </div></div>""",
                 unsafe_allow_html=True,
             )
+
+    if "windows_expected" in data_health:
+        present = data_health["windows_present"]
+        expected = data_health["windows_expected"]
+        below_target = data_health["snapshots_below_target"]
+        target = data_health["snapshot_record_target"]
+        st.caption(
+            f"{present:,}/{expected:,} expected market windows present. "
+            f"{below_target:,} present snapshots returned fewer than {target} records."
+        )
 
     st.markdown("### Recent pipeline checks")
     c1, c2, c3, c4 = st.columns(4)
@@ -3493,7 +3503,7 @@ elif chapter == "08 · Data Health":
 
 **Enrichment coverage.** Channel enrichment is complete only when channel name, subscriber count, channel view count and channel video count are all present.
 
-**Pipeline freshness.** The audit layer treats the pipeline as fresh when the latest successful run is no more than 9 hours old. Audit history also tracks success/failure, retries and fetched-versus-written record counts.
+**Pipeline freshness.** Freshness uses the latest validated six-hour collection window with every expected market present. The threshold is 9 hours. Audit history tracks run outcomes, retries and fetched-versus-written record counts.
 
 **Lifecycle explorer.** One lifecycle is one video × market. Entry rank is the first observed trending rank for that lifecycle. Observed lifetime counts distinct collected calendar days; it does not assume the video remained trending on unobserved days.
         """)

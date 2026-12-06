@@ -1,3 +1,4 @@
+import argparse
 import os
 import json
 import boto3
@@ -10,6 +11,7 @@ from ai.build_fact_package import (
     add_prediction_results,
 )
 from analytics.historical_intelligence import prepare_historical_intelligence
+from snapshot_quality import TARGET_RECORD_COUNT, summarize_windows, window_start
 
 load_dotenv()
 
@@ -50,11 +52,11 @@ def upload_json_to_s3(data, key):
     )
 
 
-def build_ai_fact_package_artifact():
+def build_ai_fact_package_artifact(raw=None, intel=None, prediction_results=None):
     """Build and persist the compact AI evidence package."""
     print("Building TrendAtlas AI fact package...")
 
-    fact_package = build_fact_package()
+    fact_package = build_fact_package(raw, intel, prediction_results)
 
     upload_json_to_s3(
         fact_package,
@@ -67,17 +69,16 @@ def build_ai_fact_package_artifact():
     )
 
 
-def build_current_predictions_artifact(raw, intel):
+def build_current_predictions_artifact(raw, intel, prediction_results=None):
     """Precompute the latest persistence predictions for Streamlit."""
     print("Building TrendAtlas current predictions...")
 
 
 
 
-    scored, prediction_date = add_prediction_results(
-        raw,
-        intel["latest_video_state"],
-    )
+    if prediction_results is None:
+        prediction_results = add_prediction_results(raw, intel["latest_video_state"])
+    scored, prediction_date = prediction_results
 
     artifact = {
         "prediction_date": str(prediction_date),
@@ -242,7 +243,7 @@ def build_content_regions_artifact(raw, intel):
     )
 
 
-def build_data_health_artifact(raw, intel):
+def build_data_health_artifact(raw, intel, *, now=None):
     """
     Precompute the historical evidence required by Data Health.
 
@@ -257,6 +258,7 @@ def build_data_health_artifact(raw, intel):
         q["fetch_timestamp"],
         utc=True,
         errors="coerce",
+        format="ISO8601",
     )
 
     q["fetch_date"] = pd.to_datetime(
@@ -264,39 +266,22 @@ def build_data_health_artifact(raw, intel):
         errors="coerce",
     ).dt.normalize()
 
-    expected_regions = {"CA", "GB", "IN", "US"}
-
-    # ---------------------------------------------------------
-    # Region completeness
-    # ---------------------------------------------------------
-
-    region_days = (
-        q.dropna(subset=["fetch_date", "region_code"])
-        .groupby("fetch_date")["region_code"]
-        .agg(lambda x: set(x.dropna().astype(str)))
+    expected_regions = {
+        region.strip().upper()
+        for region in os.getenv("YOUTUBE_REGIONS", "US,IN,GB,CA").split(",")
+    }
+    observations = q[["fetch_timestamp", "region_code"]].dropna().drop_duplicates()
+    latest_observation = observations["fetch_timestamp"].max()
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    last_closed_window = window_start(now) - pd.Timedelta(hours=6)
+    quality = summarize_windows(
+        observations.itertuples(index=False, name=None),
+        expected_regions,
+        observations["fetch_timestamp"].min(),
+        max(last_closed_window, latest_observation),
     )
-
-    complete_dates = [
-        d
-        for d, regions in region_days.items()
-        if expected_regions.issubset(regions)
-    ]
-
-    latest_complete = (
-        max(complete_dates)
-        if complete_dates
-        else q["fetch_date"].max()
-    )
-
-    latest_regions = (
-        region_days.get(latest_complete, set())
-        if pd.notna(latest_complete)
-        else set()
-    )
-
-    region_coverage = len(
-        expected_regions.intersection(latest_regions)
-    )
+    latest_complete = quality["latest_complete_at"]
+    region_coverage = len(quality["latest_present_regions"])
 
     # ---------------------------------------------------------
     # Enrichment
@@ -394,11 +379,7 @@ def build_data_health_artifact(raw, intel):
         )
     )
 
-    below_expected_snapshots = int(
-        (
-            snapshot_counts["records_received"] < 100
-        ).sum()
-    )
+    below_target = int((snapshot_counts["records_received"] < TARGET_RECORD_COUNT).sum())
 
     # ---------------------------------------------------------
     # Lifecycle explorer
@@ -481,12 +462,22 @@ def build_data_health_artifact(raw, intel):
     )
 
     artifact = {
-        "latest_complete": str(latest_complete),
+        "latest_complete": latest_complete,
         "region_coverage": region_coverage,
         "enrichment_pct": enrichment_pct,
         "category_pct": category_pct,
         "duplicate_count": duplicate_count,
-        "below_expected_snapshots": below_expected_snapshots,
+        "below_expected_snapshots": below_target,  # Compatibility for older artifact readers.
+        "snapshots_below_target": below_target,
+        "snapshot_record_target": TARGET_RECORD_COUNT,
+        "snapshots_present": len(snapshot_counts),
+        "latest_snapshot_records": {
+            region: int(count)
+            for region, count in snapshot_counts[
+                snapshot_counts["fetch_timestamp"].dt.floor("6h") == window_start(latest_observation)
+            ].sort_values("fetch_timestamp")[["region_code", "records_received"]].itertuples(index=False, name=None)
+        },
+        **quality,
         "market_rows": market_rows,
         "lifecycle_rows": lifecycle.to_dict(
             orient="records"
@@ -512,29 +503,26 @@ def build_data_health_artifact(raw, intel):
 
 
 
-def main():
-    # AI fact package currently owns its own historical loading path.
-    build_ai_fact_package_artifact()
-
-    print(
-        "Loading shared TrendAtlas historical intelligence..."
-    )
-
-    # One historical load for all remaining serving artifacts.
-    raw = load_raw_history()
+def main(*, cache_path=None):
+    print("Loading validated TrendAtlas history...")
+    raw = load_raw_history(cache_path=cache_path)
+    if raw.empty:
+        raise ValueError("No validated raw snapshots available for serving")
     intel = prepare_historical_intelligence(raw)
+    predictions = add_prediction_results(raw, intel["latest_video_state"])
 
-    build_current_predictions_artifact(raw, intel)
+    build_ai_fact_package_artifact(raw, intel, predictions)
+    build_current_predictions_artifact(raw, intel, predictions)
     build_latest_video_state_artifact(raw, intel)
     build_lifecycle_history_artifact(raw, intel)
-
     build_content_regions_artifact(raw, intel)
     build_data_health_artifact(raw, intel)
-
-    print(
-        "TrendAtlas serving artifacts built successfully."
-    )
+    print("TrendAtlas serving artifacts built successfully.")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Rebuild TrendAtlas serving artifacts")
+    parser.add_argument("--cache", default=os.getenv("TRENDATLAS_HISTORY_CACHE"))
+    parser.add_argument("--full-rebuild", action="store_true", help="Bypass the validated raw snapshot cache")
+    args = parser.parse_args()
+    main(cache_path=None if args.full_rebuild else args.cache)
